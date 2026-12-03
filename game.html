@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Orbit Catcher — a tiny game built by an AI agent from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #05070f; height: 100%; overflow: hidden;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #eaf2ff;
+    -webkit-user-select: none; user-select: none; touch-action: none; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+<script>
+"use strict";
+/* Orbit Catcher — one file, no libraries.
+   Stars streak in from deep space toward the core. Slide your shield
+   around the orbit ring to catch them. Three stars hitting the core
+   ends the run. Catch streaks build a combo multiplier. */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const params = new URLSearchParams(location.search);
+const DEMO = params.get("demo") === "1";
+
+let W = 0, H = 0, CX = 0, CY = 0, RING = 0, CORE = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + "px"; canvas.style.height = H + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  CX = W / 2; CY = H / 2;
+  RING = Math.min(W, H) * 0.34;
+  CORE = Math.min(W, H) * 0.055;
+}
+window.addEventListener("resize", resize);
+resize();
+
+/* deterministic-ish starfield backdrop */
+const bgStars = [];
+for (let i = 0; i < 160; i++) {
+  bgStars.push({ x: Math.random(), y: Math.random(), r: Math.random() * 1.6 + 0.4,
+                 tw: Math.random() * Math.PI * 2 });
+}
+
+const state = {
+  mode: "title",            // title | play | over
+  score: 0, best: 0, lives: 3, combo: 0, caught: 0,
+  paddle: -Math.PI / 2,     // angle on the ring
+  paddleVel: 0,
+  stars: [], bursts: [], floaters: [],
+  spawnTimer: 0, elapsed: 0, shake: 0, flash: 0,
+  message: "", messageT: 0
+};
+const PADDLE_ARC = 0.62;    // radians of shield coverage
+const keys = { left: false, right: false };
+let touchAngle = null;
+
+function reset() {
+  state.score = 0; state.lives = 3; state.combo = 0; state.caught = 0;
+  state.stars = []; state.bursts = []; state.floaters = [];
+  state.spawnTimer = 0.4; state.elapsed = 0; state.shake = 0; state.flash = 0;
+  state.paddle = -Math.PI / 2; state.paddleVel = 0;
+  state.mode = "play";
+  say("CATCH THE STARS!");
+}
+function say(text) { state.message = text; state.messageT = 1.6; }
+
+function spawnStar() {
+  const a = Math.random() * Math.PI * 2;
+  const dist = RING + 540 + Math.random() * 140;
+  const speed = 150 + Math.min(190, state.elapsed * 4.2) + Math.random() * 55;
+  state.stars.push({
+    x: CX + Math.cos(a) * dist, y: CY + Math.sin(a) * dist,
+    vx: -Math.cos(a) * speed, vy: -Math.sin(a) * speed,
+    r: 9 + Math.random() * 5, spin: Math.random() * Math.PI * 2,
+    hue: [45, 190, 320, 130][Math.floor(Math.random() * 4)]
+  });
+}
+
+function burst(x, y, hue, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = 60 + Math.random() * 220;
+    state.bursts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+                        life: 0.55 + Math.random() * 0.3, hue });
+  }
+}
+function floater(x, y, text, hue) {
+  state.floaters.push({ x, y, text, hue, life: 0.9 });
+}
+
+function angleDiff(a, b) {
+  let d = a - b;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+function demoSteer(dt) {
+  /* aim the shield at the star closest to the ring */
+  let target = null, bestD = Infinity;
+  for (const s of state.stars) {
+    const d = Math.hypot(s.x - CX, s.y - CY);
+    if (d < bestD) { bestD = d; target = s; }
+  }
+  if (target) {
+    const want = Math.atan2(target.y - CY, target.x - CX);
+    const d = angleDiff(want, state.paddle);
+    state.paddleVel = Math.max(-3.4, Math.min(3.4, d * 9));
+  } else {
+    state.paddleVel *= Math.pow(0.02, dt);
+  }
+}
+
+function update(dt) {
+  for (const b of bgStars) b.tw += dt * 2;
+  if (state.messageT > 0) state.messageT -= dt;
+  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 26);
+  if (state.flash > 0) state.flash = Math.max(0, state.flash - dt * 2.4);
+
+  /* paddle movement */
+  if (DEMO && state.mode === "play") demoSteer(dt);
+  else if (touchAngle !== null) {
+    const d = angleDiff(touchAngle, state.paddle);
+    state.paddleVel = Math.max(-5.5, Math.min(5.5, d * 14));
+  } else {
+    const accel = 26;
+    if (keys.left) state.paddleVel -= accel * dt;
+    if (keys.right) state.paddleVel += accel * dt;
+    state.paddleVel *= Math.pow(0.0015, dt);
+    state.paddleVel = Math.max(-4.6, Math.min(4.6, state.paddleVel));
+  }
+  state.paddle += state.paddleVel * dt;
+
+  if (state.mode !== "play") { updateFx(dt); return; }
+  state.elapsed += dt;
+
+  state.spawnTimer -= dt;
+  if (state.spawnTimer <= 0) {
+    spawnStar();
+    const gap = Math.max(0.42, 1.05 - state.elapsed * 0.014);
+    state.spawnTimer = gap * (0.7 + Math.random() * 0.6);
+  }
+
+  for (let i = state.stars.length - 1; i >= 0; i--) {
+    const s = state.stars[i];
+    s.x += s.vx * dt; s.y += s.vy * dt; s.spin += dt * 3;
+    const d = Math.hypot(s.x - CX, s.y - CY);
+    const a = Math.atan2(s.y - CY, s.x - CX);
+    if (Math.abs(d - RING) < s.r + 10 && Math.abs(angleDiff(a, state.paddle)) < PADDLE_ARC / 2) {
+      state.combo++;
+      const mult = 1 + Math.floor(state.combo / 5);
+      const pts = 10 * mult;
+      state.score += pts; state.caught++;
+      burst(s.x, s.y, s.hue, 14);
+      floater(s.x, s.y - 14, "+" + pts, s.hue);
+      if (state.combo > 0 && state.combo % 10 === 0) say(state.combo + " COMBO!");
+      state.stars.splice(i, 1);
+    } else if (d < CORE + s.r * 0.6) {
+      state.lives--; state.combo = 0; state.shake = 9; state.flash = 1;
+      burst(s.x, s.y, 0, 22);
+      state.stars.splice(i, 1);
+      if (state.lives <= 0) {
+        state.mode = "over";
+        state.best = Math.max(state.best, state.score);
+        say("CORE BREACHED");
+      } else {
+        say(state.lives === 1 ? "LAST SHIELD!" : "CORE HIT!");
+      }
+    }
+  }
+  updateFx(dt);
+}
+
+function updateFx(dt) {
+  for (let i = state.bursts.length - 1; i >= 0; i--) {
+    const p = state.bursts[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.92; p.vy *= 0.92; p.life -= dt;
+    if (p.life <= 0) state.bursts.splice(i, 1);
+  }
+  for (let i = state.floaters.length - 1; i >= 0; i--) {
+    const f = state.floaters[i];
+    f.y -= 46 * dt; f.life -= dt;
+    if (f.life <= 0) state.floaters.splice(i, 1);
+  }
+}
+
+function drawStarShape(x, y, r, rot, hue) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    const a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+    if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+    else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+  }
+  ctx.closePath();
+  ctx.fillStyle = "hsl(" + hue + ",95%,68%)";
+  ctx.shadowColor = "hsl(" + hue + ",95%,60%)"; ctx.shadowBlur = 16;
+  ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  ctx.fillStyle = "#05070f";
+  ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  if (state.shake > 0) {
+    ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+  }
+  /* backdrop */
+  for (const b of bgStars) {
+    const a = 0.35 + 0.3 * Math.sin(b.tw);
+    ctx.fillStyle = "rgba(190,215,255," + a.toFixed(3) + ")";
+    ctx.beginPath(); ctx.arc(b.x * W, b.y * H, b.r, 0, Math.PI * 2); ctx.fill();
+  }
+  /* orbit ring */
+  ctx.strokeStyle = "rgba(110,160,255,0.35)"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(CX, CY, RING, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = "rgba(110,160,255,0.12)";
+  ctx.beginPath(); ctx.arc(CX, CY, RING + 26, 0, Math.PI * 2); ctx.stroke();
+
+  /* core */
+  const pulse = 1 + 0.06 * Math.sin(state.elapsed * 3);
+  const grad = ctx.createRadialGradient(CX, CY, 2, CX, CY, CORE * 1.9);
+  grad.addColorStop(0, "#fff6d8"); grad.addColorStop(0.45, "#ffd34d");
+  grad.addColorStop(1, "rgba(255,140,0,0)");
+  ctx.fillStyle = grad;
+  ctx.beginPath(); ctx.arc(CX, CY, CORE * 1.9 * pulse, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffe9a8";
+  ctx.beginPath(); ctx.arc(CX, CY, CORE * pulse, 0, Math.PI * 2); ctx.fill();
+
+  /* shield paddle */
+  const a0 = state.paddle - PADDLE_ARC / 2, a1 = state.paddle + PADDLE_ARC / 2;
+  ctx.lineCap = "round";
+  ctx.strokeStyle = "rgba(64,224,255,0.35)"; ctx.lineWidth = 22;
+  ctx.beginPath(); ctx.arc(CX, CY, RING, a0, a1); ctx.stroke();
+  ctx.strokeStyle = "#54e6ff"; ctx.lineWidth = 9;
+  ctx.shadowColor = "#54e6ff"; ctx.shadowBlur = 18;
+  ctx.beginPath(); ctx.arc(CX, CY, RING, a0, a1); ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  /* incoming stars */
+  for (const s of state.stars) drawStarShape(s.x, s.y, s.r, s.spin, s.hue);
+
+  /* particles + floating score */
+  for (const p of state.bursts) {
+    ctx.fillStyle = "hsla(" + p.hue + ",95%,70%," + Math.max(0, p.life).toFixed(3) + ")";
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.font = "700 22px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign = "center";
+  for (const f of state.floaters) {
+    ctx.fillStyle = "hsla(" + f.hue + ",95%,78%," + Math.max(0, f.life).toFixed(3) + ")";
+    ctx.fillText(f.text, f.x, f.y);
+  }
+
+  if (state.flash > 0) {
+    ctx.fillStyle = "rgba(255,60,60," + (state.flash * 0.22).toFixed(3) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.restore();
+
+  /* HUD */
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#eaf2ff";
+  ctx.font = "800 44px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText(String(state.score), CX, 64);
+  ctx.font = "600 15px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "rgba(190,215,255,0.8)";
+  ctx.fillText("SCORE", CX, 88);
+  if (state.combo >= 3) {
+    ctx.fillStyle = "#ffd34d";
+    ctx.font = "800 24px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("COMBO x" + state.combo, CX, 122);
+  }
+  /* lives as core pips */
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < state.lives ? "#ffd34d" : "rgba(255,211,77,0.18)";
+    ctx.beginPath(); ctx.arc(CX - 34 + i * 34, H - 44, 11, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.font = "600 14px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "rgba(190,215,255,0.75)";
+  ctx.fillText("CORE SHIELDS", CX, H - 66);
+
+  if (state.messageT > 0 && state.mode === "play") {
+    ctx.globalAlpha = Math.min(1, state.messageT);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "800 30px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText(state.message, CX, CY - RING - 44);
+    ctx.globalAlpha = 1;
+  }
+
+  if (state.mode === "title") {
+    ctx.fillStyle = "rgba(5,7,15,0.55)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 52px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("ORBIT", CX, CY - 66);
+    ctx.fillStyle = "#54e6ff";
+    ctx.fillText("CATCHER", CX, CY - 8);
+    ctx.fillStyle = "#eaf2ff";
+    ctx.font = "600 19px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("Slide the shield. Catch the stars.", CX, CY + 40);
+    ctx.fillText("Protect the core — 3 hits ends the run.", CX, CY + 68);
+    ctx.fillStyle = "#ffd34d";
+    ctx.font = "800 24px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText(DEMO ? "DEMO MODE" : "TAP OR PRESS SPACE", CX, CY + 126);
+  }
+  if (state.mode === "over") {
+    ctx.fillStyle = "rgba(5,7,15,0.62)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#ff6b6b";
+    ctx.font = "900 46px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("GAME OVER", CX, CY - 40);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "800 34px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("SCORE " + state.score, CX, CY + 14);
+    ctx.font = "600 18px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "rgba(190,215,255,0.85)";
+    ctx.fillText(state.caught + " stars caught · best " + state.best, CX, CY + 48);
+    ctx.fillStyle = "#ffd34d";
+    ctx.font = "800 23px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText(DEMO ? "RESTARTING…" : "TAP OR PRESS SPACE TO RETRY", CX, CY + 104);
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* input */
+function press() {
+  if (state.mode === "title" || state.mode === "over") reset();
+}
+window.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = true;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = true;
+  if (e.key === " " || e.key === "Enter") { press(); e.preventDefault(); }
+});
+window.addEventListener("keyup", (e) => {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = false;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = false;
+});
+function pointerAngle(e) {
+  const t = e.touches ? e.touches[0] : e;
+  return Math.atan2(t.clientY - CY, t.clientX - CX);
+}
+canvas.addEventListener("pointerdown", (e) => { touchAngle = pointerAngle(e); press(); });
+canvas.addEventListener("pointermove", (e) => { if (touchAngle !== null) touchAngle = pointerAngle(e); });
+canvas.addEventListener("pointerup", () => { touchAngle = null; });
+canvas.addEventListener("pointercancel", () => { touchAngle = null; });
+
+if (DEMO) {
+  reset();
+  /* keep the demo running forever for capture */
+  setInterval(() => { if (state.mode === "over") reset(); }, 1600);
+}
+</script>
+</body>
+</html>
